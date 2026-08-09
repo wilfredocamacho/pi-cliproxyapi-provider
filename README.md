@@ -10,7 +10,8 @@ Provider extension that discovers models from [CLIProxyAPI](https://github.com/r
 4. Maps the CLIProxyAPI catalog into pi models, including Fast service-tier capability.
 5. Registers inference against `{root}/backend-api/`.
 6. Provides `/fast` to toggle OpenAI priority processing for supported models.
-7. In interactive TUI sessions, shows footer elapsed time during runs and a TPS / token usage toast when the agent settles.
+7. Caches the model catalog in `~/.pi/agent/cliproxyapi-models.json`, refreshes it in the background on startup, and provides `/cliproxyapi-refresh` to force a refresh.
+8. In interactive TUI sessions, shows footer elapsed time during runs and a TPS / token usage toast when the agent settles.
 
 ## Install
 
@@ -64,9 +65,9 @@ Then choose:
    - base URL — preferred form is host:port, e.g. `http://127.0.0.1:8317`
    - API key
 
-Final login validation calls `{root}/v1/models?client_version=pi`:
+Final login validation calls `{root}/v1/models?client_version=pi` (this always bypasses the model cache and forces a fresh remote query):
 
-- **HTTP 200** → login succeeds (empty model list is still OK)
+- **HTTP 200** → login succeeds (empty model list is still OK) and the model cache is rewritten
 - **non-200 / network error** → login fails and you are prompted to re-enter base URL + API key
 
 On success:
@@ -89,24 +90,26 @@ You can still configure without `/login`.
 {
   "baseUrl": "http://127.0.0.1:8317",
   "apiKey": "12345",
-  "fast": false
+  "fast": false,
+  "pause": false
 }
 ```
 
 Optional fields:
 
 | Field | Default | Description |
-|-------|---------|-------------|
+| ------- | --------- | ------------- |
 | `baseUrl` | `http://127.0.0.1:8317` | CLIProxyAPI address |
 | `apiKey` | _(required unless set via /login or env)_ | Bearer token / CPA API key |
 | `providerId` | `cliproxyapi` | Provider id shown in `/model` |
 | `providerName` | `CLIProxyAPI` | Display name in `/login` and UI |
 | `fast` | `false` | Persisted Fast mode preference; only applies to catalog-supported models |
+| `pause` | `false` | Persisted request-pause preference; provider requests wait until it is cleared |
 
 ### Environment overrides
 
 | Variable | Overrides |
-|----------|-----------|
+| ---------- | ----------- |
 | `CLIPROXYAPI_BASE_URL` | `baseUrl` |
 | `CLIPROXYAPI_API_KEY` | `apiKey` |
 | `CLIPROXYAPI_PROVIDER_ID` | `providerId` |
@@ -127,7 +130,7 @@ The Fast preference resolves separately as `CLIPROXYAPI_FAST` → `cliproxyapi.j
 Preferred form is **host:port only**:
 
 | Input | Inference baseUrl | Models URL |
-|-------|-------------------|------------|
+| ------- | ------------------- | ------------ |
 | `http://127.0.0.1:8317` | `http://127.0.0.1:8317/backend-api/` | `http://127.0.0.1:8317/v1/models?client_version=pi` |
 | `http://127.0.0.1:8317/backend-api` | `http://127.0.0.1:8317/backend-api/` | same models URL |
 | `http://127.0.0.1:8317/v1` | `http://127.0.0.1:8317/backend-api/` | same models URL |
@@ -149,14 +152,60 @@ Each invocation switches Fast between on and off and writes the result to `<agen
 
 When Fast is effective, the host's model status appends a yellow lowercase `fast`, for example `gpt-5.6-sol • xhigh • fast`. When Fast is off or the selected model is unsupported, the original model status remains unchanged. Supported models do not produce a separate status notification. Running `/fast` with an unsupported model still updates the global preference; enabling it warns that the current model cannot use Fast.
 
-Fast capability is catalog-driven: the plugin considers a CLIProxyAPI model Fast-capable when its `service_tiers` field is a non-empty array. The `additional_speed_tiers` field is ignored. For supported models, Fast injects `service_tier: "priority"`; unsupported models are left unchanged. Fast is independent from the host's reasoning/thinking level.
+Fast capability is catalog-driven: the plugin considers a CLIProxyAPI model Fast-capable when its `service_tiers` field is a non-empty array. The `additional_speed_tiers` field is ignored. For supported models, Fast injects `service_tier: "priority"`; unsupported models are left unchanged. Fast is independent from pi's reasoning/thinking level. When `models.dev` provides `experimental.modes.fast.cost`, the registered model cost switches to those Fast rates as well; the provider is refreshed when `/fast` is toggled. If no Fast price is published, the standard price is retained. The plugin does not guess Fast prices from `-pro`/`-fast` model IDs.
+
+## Pausing provider requests
+
+Pause provider requests with:
+
+```text
+/pause
+```
+
+Use `/continue` to clear the pause:
+
+```text
+/continue
+```
+
+Both commands persist the `pause` boolean in `~/.pi/agent/cliproxyapi.json`. Before every provider request, the extension rereads this setting. When it is `true`, the request waits asynchronously and checks again every 200 ms until `/continue` sets it to `false`. A pause issued during an active run lets that run finish before Elapsed stops; a run that starts while paused excludes its waiting time from Elapsed and TPS.
+
+## Model cache
+
+The provider keeps a separate cache file so startup stays fast when CLIProxyAPI is slow or briefly unreachable:
+
+`~/.pi/agent/cliproxyapi-models.json`
+
+The cache stores only model metadata and derived endpoint URLs — the model list, Fast-capable IDs, `inferenceBaseUrl`, `modelsUrl`, and a `fetchedAt` timestamp. It **never** stores your API key or other credentials.
+
+| Property | Value |
+|----------|-------|
+| Cache file | `~/.pi/agent/cliproxyapi-models.json` |
+| Remote query timeout | 60 seconds |
+| Scope | tied to the current `baseUrl` (a different base URL ignores the existing cache) |
+
+### Startup / resume behavior
+
+When the provider loads (including session resume):
+
+1. If a cache exists for the configured `baseUrl`, its models are registered immediately. A remote query to `{root}/v1/models?client_version=pi` then runs in the background; on success, the cache is rewritten and the registered model list is refreshed. If the query fails, the existing cache remains active.
+2. If no matching cache exists, the remote query runs synchronously. On success, the cache is written and the fetched models are registered. If it fails, startup logs a warning and no models are registered until the proxy responds.
+
+Use `/cliproxyapi-refresh` to force an immediate remote refresh of the model catalog.
+
+### Refresh commands
+
+- `/cliproxyapi-refresh` — force an immediate remote refresh of the model catalog, rewrite the cache, and update registered models. Use this after adding or removing models on the proxy without restarting pi.
+- `/login CLIProxyAPI` / `/login cliproxyapi` — re-entering credentials always forces a fresh models query and rewrites the cache.
+
+Delete `~/.pi/agent/cliproxyapi-models.json` to clear the cache manually.
 
 ## Model mapping
 
 From CPA catalog entry → pi model:
 
 | CPA field | Pi field |
-|-----------|----------|
+| ----------- | ---------- |
 | `slug` | `id` |
 | `display_name` | `name` |
 | `context_window` | `contextWindow` |
@@ -164,7 +213,9 @@ From CPA catalog entry → pi model:
 | `supported_reasoning_levels[].effort` | `thinkingLevelMap` + `reasoning` |
 | `visibility: "hide"` | skipped |
 
-Unsupported pi thinking levels are set to `null` so they are hidden in the UI. Cost is reported as zero (proxy pricing is unknown).
+Unsupported pi thinking levels are set to `null` so they are hidden in the UI. When available, prices are matched against canonical model entries in `models.dev`; `cost.tiers[].tier.size` becomes pi's `inputTokensAbove`, including thresholds such as `272000`. The legacy `context_over_200k` field is used only when no explicit tiers are present. Ambiguous reseller prices are not selected arbitrarily and fall back to zero. These are catalog/list prices, not a guarantee of CPA's own markup or billing.
+
+The raw `models.dev` response is cached for 24 hours at `~/.pi/agent/tmp/models-dev-cache.json`. A fresh cache avoids the network request; an expired cache is refreshed with a three-second timeout, and stale data is retained if refresh fails. If neither the network nor a previous cache is available, pricing safely falls back to zero. A small explicit alias table covers known CLIProxyAPI variants such as `gemini-pro-agent` → `gemini-3.1-pro-preview`; unknown variants are not guessed.
 
 ## Migration from static models.json
 
@@ -186,10 +237,11 @@ Disable just this helper via `pi config` or `omp config` if you only want the CL
 
 ## Failure behavior
 
+- CLIProxyAPI `closed network connection` responses are normalized as transient network errors so pi's agent-level retry policy reconnects and restarts the interrupted assistant turn. Completed conversation and tool results remain available; token streaming does not resume from the exact interruption point.
 - Before setup / without credentials: provider still appears in `/login`; no models are listed yet.
 - After successful `/login`: models are registered; credentials are stored in `auth.json` and mirrored to `cliproxyapi.json`.
 - The built-in `/logout` command removes only the matching `auth.json` credential; environment variables and `cliproxyapi.json` are unchanged.
-- If a models request returns **HTTP 401** or CPA is unreachable during startup, a warning is logged; reconfigure via `/login CLIProxyAPI` or fix config/env.
+- If a models request returns **HTTP 401** or CPA is unreachable during startup, an existing matching cache remains in use while the background refresh fails. Only when no cache is available is a warning logged; reconfigure via `/login CLIProxyAPI` or fix config/env.
 - Login final step validates credentials by requesting models:
   - HTTP 200 (including empty catalog) → credentials are persisted
   - non-200 / network / invalid baseUrl → nothing is persisted; re-enter baseUrl + API key

@@ -1,13 +1,20 @@
 import { type ExtensionAPI, type ExtensionContext, FooterComponent } from "@earendil-works/pi-coding-agent";
+import type { ProactiveCompactionSettings } from "./auto-compact.ts";
 import type { FastModeController } from "./fast.ts";
+import { type PauseController, pauseController } from "./pause.ts";
 
 const FAST_FOOTER_PATCH = Symbol.for("@router-for-me/pi-cliproxyapi-provider/fast-footer-patch");
 const FAST_REFRESH_STATUS_KEY = "cliproxyapi-fast-refresh";
+// Orange labels: truecolor #ffa500, xterm 214
+const ORANGE_TRUECOLOR = "\x1b[38;2;255;165;0m";
+const ORANGE_256 = "\x1b[38;5;214m";
+const FG_RESET = "\x1b[39m";
 
 interface MutableModel {
 	id: string;
 	provider: string;
 	reasoning: boolean;
+	contextWindow: number;
 }
 
 interface FooterSessionLike {
@@ -19,6 +26,7 @@ interface FooterSessionLike {
 
 interface FooterComponentLike {
 	session?: FooterSessionLike;
+	autoCompactEnabled?: boolean;
 }
 
 interface FooterPatchState {
@@ -37,6 +45,8 @@ export function formatFastModelStatus(
 	thinkingLevel: string,
 	fastEnabled: boolean,
 	fastLabel = "fast",
+	paused = false,
+	pausedLabel = "paused",
 ): string {
 	let status = modelName;
 	if (supportsReasoning) {
@@ -45,7 +55,17 @@ export function formatFastModelStatus(
 	if (fastEnabled) {
 		status += ` • ${fastLabel}`;
 	}
+	if (paused) {
+		status += ` • ${pausedLabel}`;
+	}
 	return status;
+}
+
+/** Colorize status labels in orange (distinct from yellow warning/fast). */
+export function formatOrangeLabel(theme: { getColorMode?: () => string } | undefined, text: string): string {
+	if (!theme) return text;
+	const ansi = theme.getColorMode?.() === "truecolor" ? ORANGE_TRUECOLOR : ORANGE_256;
+	return `${ansi}${text}${FG_RESET}`;
 }
 
 function installFooterPatch(controller: FastFooterController): void {
@@ -57,12 +77,13 @@ function installFooterPatch(controller: FastFooterController): void {
 			controllers: new Set(),
 			originalRender,
 			patchedRender(this: FooterComponent, width: number): string[] {
-				const session = (this as unknown as FooterComponentLike).session;
+				const footer = this as unknown as FooterComponentLike;
+				const session = footer.session;
 				const model = session?.state.model;
 				let activeController: FastFooterController | undefined;
 				if (model) {
 					for (const candidate of patchState?.controllers ?? []) {
-						if (candidate.isEffectiveFor(model)) {
+						if (candidate.isProviderModel(model)) {
 							activeController = candidate;
 							break;
 						}
@@ -74,17 +95,27 @@ function installFooterPatch(controller: FastFooterController): void {
 
 				const originalId = model.id;
 				const originalReasoning = model.reasoning;
-				model.id = activeController.formatModelStatus(
-					originalId,
-					originalReasoning,
-					session?.state.thinkingLevel ?? "off",
+				const originalContextWindow = model.contextWindow;
+				const fastEnabled = activeController.isEffectiveFor(model);
+				if (fastEnabled || activeController.isPaused()) {
+					model.id = activeController.formatModelStatus(
+						originalId,
+						originalReasoning,
+						session?.state.thinkingLevel ?? "off",
+						fastEnabled,
+					);
+					model.reasoning = false;
+				}
+				model.contextWindow = activeController.getDisplayContextWindow(
+					originalContextWindow,
+					footer.autoCompactEnabled ?? false,
 				);
-				model.reasoning = false;
 				try {
 					return originalRender.call(this, width);
 				} finally {
 					model.id = originalId;
 					model.reasoning = originalReasoning;
+					model.contextWindow = originalContextWindow;
 				}
 			},
 		};
@@ -115,6 +146,8 @@ export class FastFooterController {
 	constructor(
 		private readonly providerId: string,
 		private readonly fastMode: FastModeController,
+		private readonly resolveCompactionSettings: () => ProactiveCompactionSettings | undefined = () => undefined,
+		private readonly pauseMode: PauseController = pauseController,
 	) {}
 
 	register(pi: ExtensionAPI): void {
@@ -133,13 +166,40 @@ export class FastFooterController {
 		});
 	}
 
-	formatModelStatus(modelName: string, supportsReasoning: boolean, thinkingLevel: string): string {
-		const fastLabel = this.activeContext?.ui.theme.fg("warning", "fast") ?? "fast";
-		return formatFastModelStatus(modelName, supportsReasoning, thinkingLevel, true, fastLabel);
+	formatModelStatus(modelName: string, supportsReasoning: boolean, thinkingLevel: string, fastEnabled = true): string {
+		const theme = this.activeContext?.ui.theme;
+		const fastLabel = theme?.fg("warning", "fast") ?? "fast";
+		const pausedLabel = formatOrangeLabel(theme, "paused");
+		return formatFastModelStatus(
+			modelName,
+			supportsReasoning,
+			thinkingLevel,
+			fastEnabled,
+			fastLabel,
+			this.pauseMode.isEnabled(),
+			pausedLabel,
+		);
+	}
+
+	isProviderModel(model: MutableModel): boolean {
+		return model.provider === this.providerId;
 	}
 
 	isEffectiveFor(model: MutableModel): boolean {
-		return model.provider === this.providerId && this.fastMode.isEffectiveFor(model.id);
+		return this.isProviderModel(model) && this.fastMode.isEffectiveFor(model.id);
+	}
+
+	isPaused(): boolean {
+		return this.pauseMode.isEnabled();
+	}
+
+	getDisplayContextWindow(contextWindow: number, autoCompactEnabled: boolean): number {
+		const settings = this.resolveCompactionSettings();
+		if (!autoCompactEnabled || !settings || !Number.isFinite(settings.reserveTokens) || settings.reserveTokens < 0) {
+			return contextWindow;
+		}
+		const availableContextWindow = contextWindow - settings.reserveTokens;
+		return availableContextWindow > 0 ? availableContextWindow : contextWindow;
 	}
 
 	refresh(ctx: ExtensionContext): void {

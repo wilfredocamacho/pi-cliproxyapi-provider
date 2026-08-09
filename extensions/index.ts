@@ -20,6 +20,7 @@
 
 import type { Api, Model, OAuthCredentials, OAuthLoginCallbacks } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { ProactiveCompactionController } from "./auto-compact.ts";
 import { CLIPROXYAPI_CODEX_API, type CliproxyCodexStreamSimple, loadCliproxyCodexStreams } from "./codex-stream.ts";
 import { FastModeController } from "./fast.ts";
 import { FastFooterController } from "./fast-footer.ts";
@@ -33,20 +34,46 @@ import {
 	isUnauthorizedModelsError,
 	loadAuthConnection,
 	loadConfigFile,
-	loadMappedModels,
 	type PiProviderModel,
 	resolveConnection,
 	resolveEndpoints,
 	resolveFastDefault,
 	resolveIdentity,
+	resolveMappedModels,
+	resolvePauseDefault,
 	saveConfigFile,
 } from "./lib.ts";
+import type { PauseController } from "./pause.ts";
+import { pauseController, waitForPauseToEnd } from "./pause.ts";
+import { registerTransientNetworkErrorRetry } from "./retry.ts";
 
 class ConfigPersistenceError extends Error {
 	constructor(cause: unknown) {
 		const message = cause instanceof Error ? cause.message : String(cause);
 		super(`Failed to save ${CONFIG_FILE_NAME}: ${message}`, { cause });
 		this.name = "ConfigPersistenceError";
+	}
+}
+
+interface RefreshResult {
+	modelCount: number;
+	modelsUrl: string;
+}
+
+class ModelRefreshCoordinator {
+	private generation = 0;
+	private activeController: AbortController | undefined;
+
+	begin(): { generation: number; signal: AbortSignal } {
+		this.activeController?.abort();
+		const controller = new AbortController();
+		this.activeController = controller;
+		this.generation += 1;
+		return { generation: this.generation, signal: controller.signal };
+	}
+
+	isCurrent(generation: number): boolean {
+		return this.generation === generation;
 	}
 }
 
@@ -137,11 +164,33 @@ async function configureAndRegister(options: {
 	defaultBaseUrl: string;
 	streamSimple: CliproxyCodexStreamSimple;
 	fastMode: FastModeController;
-}): Promise<{ modelCount: number; modelsUrl: string }> {
-	const { pi, agentDir, providerId, providerName, baseUrlInput, apiKey, defaultBaseUrl, streamSimple, fastMode } =
-		options;
+	refreshCoordinator: ModelRefreshCoordinator;
+	onFastModeChange?: (enabled: boolean, ctx: ExtensionContext) => Promise<void>;
+}): Promise<RefreshResult> {
+	const {
+		pi,
+		agentDir,
+		providerId,
+		providerName,
+		baseUrlInput,
+		apiKey,
+		defaultBaseUrl,
+		streamSimple,
+		fastMode,
+		refreshCoordinator,
+		onFastModeChange,
+	} = options;
 
-	const loaded = await loadMappedModels(baseUrlInput, apiKey);
+	const refresh = refreshCoordinator.begin();
+	const { loaded } = await resolveMappedModels(agentDir, baseUrlInput, apiKey, {
+		forceRefresh: true,
+		fastMode: fastMode.isEnabled(),
+		signal: refresh.signal,
+		shouldCommit: () => refreshCoordinator.isCurrent(refresh.generation),
+	});
+	if (!refreshCoordinator.isCurrent(refresh.generation)) {
+		throw new Error("Model refresh was superseded by a newer request.");
+	}
 
 	try {
 		saveConfigFile(agentDir, {
@@ -165,6 +214,8 @@ async function configureAndRegister(options: {
 		agentDir,
 		streamSimple,
 		fastMode,
+		refreshCoordinator,
+		onFastModeChange,
 	});
 	fastMode.setSupportedModelIds(loaded.fastModelIds);
 
@@ -179,8 +230,20 @@ function createOAuthHandlers(options: {
 	defaultBaseUrl: string;
 	streamSimple: CliproxyCodexStreamSimple;
 	fastMode: FastModeController;
+	refreshCoordinator: ModelRefreshCoordinator;
+	onFastModeChange?: (enabled: boolean, ctx: ExtensionContext) => Promise<void>;
 }) {
-	const { pi, agentDir, providerId, providerName, defaultBaseUrl, streamSimple, fastMode } = options;
+	const {
+		pi,
+		agentDir,
+		providerId,
+		providerName,
+		defaultBaseUrl,
+		streamSimple,
+		fastMode,
+		refreshCoordinator,
+		onFastModeChange,
+	} = options;
 
 	return {
 		name: providerName,
@@ -207,6 +270,8 @@ function createOAuthHandlers(options: {
 						defaultBaseUrl,
 						streamSimple,
 						fastMode,
+						refreshCoordinator,
+						onFastModeChange,
 					});
 
 					logInfo(`login ok: registered ${result.modelCount} models from ${result.modelsUrl}`);
@@ -266,10 +331,23 @@ function registerProvider(
 		agentDir: string;
 		streamSimple: CliproxyCodexStreamSimple;
 		fastMode: FastModeController;
+		refreshCoordinator?: ModelRefreshCoordinator;
+		onFastModeChange?: (enabled: boolean, ctx: ExtensionContext) => Promise<void>;
 	},
 ): void {
-	const { providerId, providerName, baseUrlInput, apiKey, models, defaultBaseUrl, agentDir, streamSimple, fastMode } =
-		options;
+	const {
+		providerId,
+		providerName,
+		baseUrlInput,
+		apiKey,
+		models,
+		defaultBaseUrl,
+		agentDir,
+		streamSimple,
+		fastMode,
+		onFastModeChange,
+	} = options;
+	const refreshCoordinator = options.refreshCoordinator ?? new ModelRefreshCoordinator();
 
 	const endpoints = resolveEndpoints(baseUrlInput);
 	const oauth = createOAuthHandlers({
@@ -280,6 +358,8 @@ function registerProvider(
 		defaultBaseUrl,
 		streamSimple,
 		fastMode,
+		refreshCoordinator,
+		onFastModeChange,
 	});
 
 	// Replace any previous registration so an earlier ambient apiKey does not linger
@@ -304,14 +384,64 @@ function registerProvider(
 	});
 }
 
+export function registerPauseCommands(options: {
+	pi: ExtensionAPI;
+	agentDir: string;
+	pauseMode: PauseController;
+}): void {
+	const { pi, agentDir, pauseMode } = options;
+
+	const setPause = async (
+		enabled: boolean,
+		commandName: string,
+		args: string,
+		ctx: ExtensionContext,
+	): Promise<void> => {
+		if (args.trim()) {
+			ctx.ui.notify(`Usage: /${commandName}`, "error");
+			return;
+		}
+
+		try {
+			saveConfigFile(agentDir, { pause: enabled });
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			ctx.ui.notify(`Failed to save pause mode: ${message}`, "error");
+			return;
+		}
+
+		pauseMode.setEnabled(enabled);
+		ctx.ui.notify(enabled ? "Requests are paused." : "Requests are continued.", "info");
+	};
+
+	pi.registerCommand("pause", {
+		description: "Pause provider requests until /continue is used.",
+		handler: async (args, ctx) => setPause(true, "pause", args, ctx),
+	});
+
+	pi.registerCommand("continue", {
+		description: "Continue provider requests paused by /pause.",
+		handler: async (args, ctx) => setPause(false, "continue", args, ctx),
+	});
+}
+
+export function registerPauseGuard(options: { pi: ExtensionAPI; agentDir: string; pauseMode: PauseController }): void {
+	const { pi, agentDir, pauseMode } = options;
+	pi.on("before_provider_request", async () => {
+		await waitForPauseToEnd(agentDir, pauseMode);
+	});
+}
+
 export function registerFastCommand(options: {
 	pi: ExtensionAPI;
 	agentDir: string;
 	providerId: string;
 	fastMode: FastModeController;
 	onStatusChange?: (ctx: ExtensionContext) => void;
+	onModeChange?: (enabled: boolean, ctx: ExtensionContext) => Promise<void>;
 }): void {
-	const { pi, agentDir, providerId, fastMode, onStatusChange } = options;
+	const { pi, agentDir, providerId, fastMode, onStatusChange, onModeChange } = options;
+	let modeChangeInProgress = false;
 
 	pi.registerCommand("fast", {
 		description: "Toggle CLIProxyAPI Fast mode globally.",
@@ -320,25 +450,144 @@ export function registerFastCommand(options: {
 				ctx.ui.notify("Usage: /fast", "error");
 				return;
 			}
-
-			const enabled = !fastMode.isEnabled();
-			try {
-				saveConfigFile(agentDir, { fast: enabled });
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				ctx.ui.notify(`Failed to save Fast mode: ${message}`, "error");
+			if (modeChangeInProgress) {
+				ctx.ui.notify("Fast mode is already being refreshed. Try again when it finishes.", "warning");
 				return;
 			}
-			fastMode.setEnabled(enabled);
-			onStatusChange?.(ctx);
 
-			const currentModel = ctx.model;
-			if (!currentModel || currentModel.provider !== providerId || !fastMode.isModelSupported(currentModel.id)) {
-				if (enabled) {
-					ctx.ui.notify("Fast mode is enabled globally, but the current model does not support it.", "warning");
-				} else {
-					ctx.ui.notify("Fast mode is disabled globally.", "info");
+			modeChangeInProgress = true;
+			try {
+				const previousEnabled = fastMode.isEnabled();
+				const enabled = !previousEnabled;
+				try {
+					saveConfigFile(agentDir, { fast: enabled });
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					ctx.ui.notify(`Failed to save Fast mode: ${message}`, "error");
+					return;
 				}
+				fastMode.setEnabled(enabled);
+				try {
+					await onModeChange?.(enabled, ctx);
+				} catch (error) {
+					// Restore all three views of the mode after a partial refresh:
+					// in-memory request behavior, persisted preference, and model metadata.
+					fastMode.setEnabled(previousEnabled);
+					const rollbackErrors: string[] = [];
+					try {
+						saveConfigFile(agentDir, { fast: previousEnabled });
+					} catch (rollbackError) {
+						rollbackErrors.push(
+							`config rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+						);
+					}
+					try {
+						await onModeChange?.(previousEnabled, ctx);
+					} catch (rollbackError) {
+						rollbackErrors.push(
+							`pricing rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+						);
+					}
+					const message = error instanceof Error ? error.message : String(error);
+					const rollbackSuffix = rollbackErrors.length > 0 ? ` (${rollbackErrors.join("; ")})` : "";
+					ctx.ui.notify(`Failed to refresh model pricing: ${message}${rollbackSuffix}`, "warning");
+					onStatusChange?.(ctx);
+					return;
+				}
+				onStatusChange?.(ctx);
+
+				const currentModel = ctx.model;
+				if (!currentModel || currentModel.provider !== providerId || !fastMode.isModelSupported(currentModel.id)) {
+					if (enabled) {
+						ctx.ui.notify("Fast mode is enabled globally, but the current model does not support it.", "warning");
+					} else {
+						ctx.ui.notify("Fast mode is disabled globally.", "info");
+					}
+				}
+			} finally {
+				modeChangeInProgress = false;
+			}
+		},
+	});
+}
+
+export function registerRefreshCommand(options: {
+	pi: ExtensionAPI;
+	agentDir: string;
+	providerId: string;
+	providerName: string;
+	defaultBaseUrl: string;
+	streamSimple: CliproxyCodexStreamSimple;
+	fastMode: FastModeController;
+	refreshCoordinator?: ModelRefreshCoordinator;
+	onRefresh?: (connection: NonNullable<ReturnType<typeof resolveConnection>>) => Promise<RefreshResult | undefined>;
+}): void {
+	const {
+		pi,
+		agentDir,
+		providerId,
+		providerName,
+		defaultBaseUrl,
+		streamSimple,
+		fastMode,
+		refreshCoordinator,
+		onRefresh,
+	} = options;
+
+	pi.registerCommand("cliproxyapi-refresh", {
+		description: "Force refresh CLIProxyAPI models from the remote catalog.",
+		handler: async (args, ctx) => {
+			if (args.trim()) {
+				ctx.ui.notify("Usage: /cliproxyapi-refresh", "error");
+				return;
+			}
+
+			const connection = resolveConnection(agentDir, providerId);
+			if (!connection) {
+				ctx.ui.notify(
+					`CLIProxyAPI is not configured. Use /login ${providerName} or /login ${providerId}.`,
+					"error",
+				);
+				return;
+			}
+
+			try {
+				let result: RefreshResult | undefined;
+				if (onRefresh) {
+					result = await onRefresh(connection);
+					if (!result) return;
+				} else {
+					const refresh = refreshCoordinator?.begin();
+					const { loaded } = await resolveMappedModels(agentDir, connection.baseUrlInput, connection.apiKey, {
+						forceRefresh: true,
+						fastMode: fastMode.isEnabled(),
+						signal: refresh?.signal,
+						shouldCommit: refresh ? () => refreshCoordinator?.isCurrent(refresh.generation) ?? true : undefined,
+					});
+					if (refresh && !refreshCoordinator?.isCurrent(refresh.generation)) return;
+					fastMode.setSupportedModelIds(loaded.fastModelIds);
+
+					const hasStoredLogin = hasLoginCredential(agentDir, providerId);
+					registerProvider(pi, {
+						providerId,
+						providerName,
+						baseUrlInput: connection.baseUrlInput,
+						apiKey: hasStoredLogin ? undefined : connection.apiKey,
+						models: loaded.models,
+						defaultBaseUrl,
+						agentDir,
+						streamSimple,
+						fastMode,
+						refreshCoordinator,
+					});
+
+					result = { modelCount: loaded.models.length, modelsUrl: loaded.modelsUrl };
+				}
+
+				ctx.ui.notify(`Refreshed ${result.modelCount} CLIProxyAPI models from ${result.modelsUrl}.`, "info");
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				ctx.ui.notify(`Failed to refresh CLIProxyAPI models: ${message}`, "error");
 			}
 		},
 	});
@@ -352,6 +601,20 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	const identity = resolveIdentity(agentDir);
 	const defaultBaseUrl = resolveDefaultBaseUrl(agentDir, identity.providerId);
 
+	let pauseEnabled = false;
+	try {
+		pauseEnabled = resolvePauseDefault(agentDir);
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		logWarn(`invalid pause configuration (${message}); using pause=false`);
+	}
+	pauseController.setEnabled(pauseEnabled);
+	registerPauseCommands({ pi, agentDir, pauseMode: pauseController });
+	registerPauseGuard({ pi, agentDir, pauseMode: pauseController });
+
+	const proactiveCompaction = new ProactiveCompactionController(agentDir, identity.providerId);
+	proactiveCompaction.register(pi);
+
 	let fastEnabled = false;
 	try {
 		fastEnabled = resolveFastDefault(agentDir);
@@ -360,26 +623,34 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		logWarn(`invalid Fast configuration (${message}); using fast=false`);
 	}
 	const fastMode = new FastModeController(fastEnabled);
+	const modelRefreshCoordinator = new ModelRefreshCoordinator();
 
 	let streamSimple: CliproxyCodexStreamSimple;
 	try {
 		const streams = await loadCliproxyCodexStreams([identity.providerId, "cliproxyapi"], {
 			shouldUseFast: (model) => model.provider === identity.providerId && fastMode.isEffectiveFor(model.id),
 		});
-		streamSimple = streams.streamSimple;
+		streamSimple = proactiveCompaction.wrapStreamSimple(streams.streamSimple);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		logWarn(`failed to load patched codex protocol: ${message}`);
 		return;
 	}
 
-	const fastFooter = new FastFooterController(identity.providerId, fastMode);
+	const fastFooter = new FastFooterController(identity.providerId, fastMode, () =>
+		proactiveCompaction.getCompactionSettings(),
+	);
+	let refreshModelsForFast: ((ctx: ExtensionContext) => Promise<void>) | undefined;
+	const onFastModeChange = async (_enabled: boolean, ctx: ExtensionContext): Promise<void> => {
+		await refreshModelsForFast?.(ctx);
+	};
 	registerFastCommand({
 		pi,
 		agentDir,
 		providerId: identity.providerId,
 		fastMode,
 		onStatusChange: (ctx) => fastFooter.refresh(ctx),
+		onModeChange: onFastModeChange,
 	});
 	fastFooter.register(pi);
 
@@ -392,9 +663,94 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		agentDir,
 		streamSimple,
 		fastMode,
+		refreshCoordinator: modelRefreshCoordinator,
+		onFastModeChange: onFastModeChange,
 	});
+	registerTransientNetworkErrorRetry(pi, identity.providerId);
 
 	const connection = resolveConnection(agentDir, identity.providerId);
+	const registerConfiguredProvider = async (
+		currentConnection: NonNullable<ReturnType<typeof resolveConnection>>,
+		options: { forceRefresh?: boolean } = {},
+	): Promise<RefreshResult | undefined> => {
+		const refresh = modelRefreshCoordinator.begin();
+		try {
+			const { loaded, fromCache } = await resolveMappedModels(
+				agentDir,
+				currentConnection.baseUrlInput,
+				currentConnection.apiKey,
+				{
+					forceRefresh: options.forceRefresh,
+					fastMode: fastMode.isEnabled(),
+					signal: refresh.signal,
+					shouldCommit: () => modelRefreshCoordinator.isCurrent(refresh.generation),
+				},
+			);
+			if (!modelRefreshCoordinator.isCurrent(refresh.generation)) return undefined;
+
+			fastMode.setSupportedModelIds(loaded.fastModelIds);
+
+			// Prefer OAuth-only registration when /login already stored credentials so
+			// `/login <provider>` jumps straight into the multi-field flow. Fall back to
+			// ambient apiKey only for config-file / env setups without auth.json.
+			const hasStoredLogin = hasLoginCredential(agentDir, identity.providerId);
+			registerProvider(pi, {
+				providerId: identity.providerId,
+				providerName: identity.providerName,
+				baseUrlInput: currentConnection.baseUrlInput,
+				apiKey: hasStoredLogin ? undefined : currentConnection.apiKey,
+				models: loaded.models,
+				defaultBaseUrl,
+				agentDir,
+				streamSimple,
+				fastMode,
+				refreshCoordinator: modelRefreshCoordinator,
+				onFastModeChange,
+			});
+
+			if (fromCache && !options.forceRefresh) {
+				void registerConfiguredProvider(currentConnection, { forceRefresh: true }).catch((error) => {
+					const message = error instanceof Error ? error.message : String(error);
+					logWarn(`failed to refresh cached models (${message}); keeping the cached model list.`);
+				});
+			}
+
+			return { modelCount: loaded.models.length, modelsUrl: loaded.modelsUrl };
+		} catch (error) {
+			if (!modelRefreshCoordinator.isCurrent(refresh.generation)) return undefined;
+			throw error;
+		}
+	};
+	refreshModelsForFast = async (ctx: ExtensionContext): Promise<void> => {
+		const currentConnection = resolveConnection(agentDir, identity.providerId);
+		if (!currentConnection) return;
+
+		const refreshed = await registerConfiguredProvider(currentConnection, { forceRefresh: true });
+		if (!refreshed) return;
+		const currentModel = ctx.model;
+		if (!currentModel || currentModel.provider !== identity.providerId) return;
+
+		const refreshedModel = ctx.modelRegistry.find(identity.providerId, currentModel.id);
+		if (!refreshedModel) {
+			throw new Error(`Refreshed model ${identity.providerId}/${currentModel.id} is unavailable`);
+		}
+		if (JSON.stringify(refreshedModel.cost) === JSON.stringify(currentModel.cost)) return;
+		if (!(await pi.setModel(refreshedModel))) {
+			throw new Error(`Unable to activate refreshed model ${identity.providerId}/${currentModel.id}`);
+		}
+	};
+	registerRefreshCommand({
+		pi,
+		agentDir,
+		providerId: identity.providerId,
+		providerName: identity.providerName,
+		defaultBaseUrl,
+		streamSimple,
+		fastMode,
+		refreshCoordinator: modelRefreshCoordinator,
+		onRefresh: (currentConnection) => registerConfiguredProvider(currentConnection, { forceRefresh: true }),
+	});
+
 	if (!connection) {
 		logInfo(
 			`not configured yet. Use /login ${identity.providerName} or /login ${identity.providerId}. ` +
@@ -405,23 +761,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	}
 
 	try {
-		const loaded = await loadMappedModels(connection.baseUrlInput, connection.apiKey);
-		fastMode.setSupportedModelIds(loaded.fastModelIds);
-		// Prefer OAuth-only registration when /login already stored credentials so
-		// `/login <provider>` jumps straight into the multi-field flow. Fall back to
-		// ambient apiKey only for config-file / env setups without auth.json.
-		const hasStoredLogin = hasLoginCredential(agentDir, identity.providerId);
-		registerProvider(pi, {
-			providerId: identity.providerId,
-			providerName: identity.providerName,
-			baseUrlInput: connection.baseUrlInput,
-			apiKey: hasStoredLogin ? undefined : connection.apiKey,
-			models: loaded.models,
-			defaultBaseUrl,
-			agentDir,
-			streamSimple,
-			fastMode,
-		});
+		await registerConfiguredProvider(connection);
 	} catch (error) {
 		const message = error instanceof Error ? error.message : String(error);
 		if (isUnauthorizedModelsError(error)) {
