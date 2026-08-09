@@ -75,8 +75,11 @@ export class ProactiveCompactionController {
 
 	register(pi: ExtensionAPI): void {
 		pi.on("session_start", (_event, ctx) => {
+			// Oh My Pi hosts have no project-trust prompt and omit ctx.isProjectTrusted;
+			// fall back to trust (Pi's own default when the option is omitted).
+			const projectTrusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
 			this.settingsManager = SettingsManager.create(ctx.cwd, this.agentDir, {
-				projectTrusted: ctx.isProjectTrusted(),
+				projectTrusted,
 			});
 			this.pending = undefined;
 		});

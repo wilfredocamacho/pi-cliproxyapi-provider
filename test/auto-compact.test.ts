@@ -132,6 +132,37 @@ describe("proactive compaction controller", () => {
 		expect(wrapped(model, { messages: [] })).toBe(baseResult);
 	});
 
+	it("registers the session on OMP hosts that do not implement ctx.isProjectTrusted", () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-agent-"));
+		const cwd = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-cwd-"));
+		tempDirs.push(agentDir, cwd);
+		const settingsPath = join(agentDir, "settings.json");
+		writeFileSync(settingsPath, `${JSON.stringify({ compaction: { enabled: true, reserveTokens: RESERVE_TOKENS } })}\n`);
+
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+		const pi = {
+			on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => handlers.set(event, handler),
+		} as unknown as ExtensionAPI; // mock boundary: narrower shape than ExtensionAPI
+		const controller = new ProactiveCompactionController(agentDir, "cliproxyapi");
+		controller.register(pi);
+
+		// Oh My Pi session context: no trust prompt, so isProjectTrusted is absent.
+		const ompCtx = {
+			cwd,
+			model: {
+				id: "gpt-5.6-sol",
+				provider: "cliproxyapi",
+				api: "openai-codex-responses",
+				contextWindow: CONTEXT_WINDOW,
+			},
+			getContextUsage: () => ({ tokens: 0, contextWindow: CONTEXT_WINDOW, percent: 0 }),
+		} as unknown as ExtensionContext;
+		Reflect.deleteProperty(ompCtx as object, "isProjectTrusted");
+
+		expect(() => handlers.get("session_start")?.({}, ompCtx)).not.toThrow();
+		expect(controller.getCompactionSettings()).toMatchObject({ enabled: true, reserveTokens: RESERVE_TOKENS });
+	});
+
 	it("reloads settings before scheduling", async () => {
 		const { ctx, handlers, model, wrapped, baseResult, settingsPath } = setup();
 		writeFileSync(
