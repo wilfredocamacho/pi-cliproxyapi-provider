@@ -1,6 +1,6 @@
 {
 	"name": "@router-for-me/pi-cliproxyapi-provider",
-	"version": "1.4.13",
+	"version": "1.4.15",
 	"description": "Pi and Oh My Pi provider extension that auto-registers CLIProxyAPI models, plus TUI elapsed/TPS status",
 	"type": "module",
 	"keywords": [
@@ -51,8 +51,8 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "2.5.3",
-		"@earendil-works/pi-ai": "0.82.0",
-		"@earendil-works/pi-coding-agent": "0.82.0",
+		"@earendil-works/pi-ai": "0.84.3",
+		"@earendil-works/pi-coding-agent": "0.84.3",
 		"@types/node": "^22.15.21",
 		"typescript": "6.0.3",
 		"vitest": "4.1.9"
