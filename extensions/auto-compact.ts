@@ -1,6 +1,6 @@
 import { type Api, type AssistantMessage, createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai";
 import { type ExtensionAPI, SettingsManager } from "@earendil-works/pi-coding-agent";
-import type { CliproxyCodexStreamSimple } from "./codex-stream.ts";
+import type { CliproxyCodexStreamSimple, CloseCodexWebSocketSessions } from "./codex-stream.ts";
 
 export const PROACTIVE_COMPACTION_ERROR_PREFIX = "context_length_exceeded: proactive compaction threshold reached";
 
@@ -9,42 +9,88 @@ export interface ProactiveCompactionSettings {
 	reserveTokens: number;
 }
 
-/**
- * Unified compaction-settings surface.
- *
- * Pi exposes `SettingsManager.create()` as a synchronous settings manager with
- * `reload()` / `getCompactionSettings()`. Oh My Pi v17 shims `SettingsManager`
- * entirely: its `create()` returns a Promise of a Settings proxy that only
- * offers path-based `get()` reads and needs no reload.
- */
-interface CompactionSettingsSource {
-	reload(): Promise<void>;
-	getCompactionSettings(): ProactiveCompactionSettings;
+export type { CloseCodexWebSocketSessions };
+
+const DEFAULT_COMPACTION_ENABLED = true;
+const DEFAULT_COMPACTION_RESERVE_TOKENS = 16384;
+
+interface CompatibleSettingsManager {
+	reload?: () => Promise<void> | void;
+	reloadFromDisk?: () => Promise<void> | void;
+	getCompactionSettings?: () => ProactiveCompactionSettings;
+	get?: (key: string) => unknown;
 }
 
-/** Oh My Pi legacy-shim settings proxy (path-based reads). */
-interface OmpSettingsProxy {
-	get(path: string): unknown;
+function isCompatibleSettingsManager(value: unknown): value is CompatibleSettingsManager {
+	return typeof value === "object" && value !== null;
 }
 
-function toCompactionSettingsSource(value: unknown): CompactionSettingsSource | undefined {
-	if (value && typeof (value as CompactionSettingsSource).reload === "function") {
-		return value as CompactionSettingsSource;
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+	return (
+		((typeof value === "object" && value !== null) || typeof value === "function") &&
+		"then" in value &&
+		typeof value.then === "function"
+	);
+}
+
+function normalizeCompactionSettings(enabled: unknown, reserveTokens: unknown): ProactiveCompactionSettings {
+	return {
+		enabled: typeof enabled === "boolean" ? enabled : DEFAULT_COMPACTION_ENABLED,
+		reserveTokens:
+			typeof reserveTokens === "number" && Number.isFinite(reserveTokens) && reserveTokens >= 0
+				? reserveTokens
+				: DEFAULT_COMPACTION_RESERVE_TOKENS,
+	};
+}
+
+function readCompactionSettings(manager: CompatibleSettingsManager): ProactiveCompactionSettings | undefined {
+	if (typeof manager.getCompactionSettings === "function") {
+		try {
+			const settings = manager.getCompactionSettings();
+			return normalizeCompactionSettings(settings?.enabled, settings?.reserveTokens);
+		} catch {
+			// Fall through to OMP's key-based settings API when available.
+		}
 	}
-	const omp = value as OmpSettingsProxy;
-	if (value && typeof omp.get === "function") {
-		return {
-			async reload() {
-				// The OMP proxy reads the latest persisted state on every get().
-			},
-			getCompactionSettings() {
-				const reserveTokens = omp.get("compaction.reserveTokens");
-				return {
-					enabled: omp.get("compaction.enabled") === true,
-					reserveTokens: typeof reserveTokens === "number" && Number.isFinite(reserveTokens) ? reserveTokens : 0,
-				};
-			},
-		};
+	if (typeof manager.get === "function") {
+		try {
+			return normalizeCompactionSettings(manager.get("compaction.enabled"), manager.get("compaction.reserveTokens"));
+		} catch {
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+async function reloadSettings(manager: CompatibleSettingsManager): Promise<void> {
+	if (typeof manager.reload === "function") {
+		try {
+			await manager.reload();
+		} catch {
+			// Keep the last successfully read settings when disk reload fails.
+		}
+		return;
+	}
+	if (typeof manager.reloadFromDisk === "function") {
+		try {
+			await manager.reloadFromDisk();
+		} catch {
+			// Keep the last successfully read settings when disk reload fails.
+		}
+	}
+}
+
+/** Session id used to key pi-ai's reused Codex WebSocket. */
+export function resolveCompactionSessionId(source?: {
+	sessionId?: unknown;
+	sessionManager?: { getSessionId?: () => unknown };
+}): string | undefined {
+	const fromManager = source?.sessionManager?.getSessionId?.();
+	if (typeof fromManager === "string" && fromManager.trim()) {
+		return fromManager.trim();
+	}
+	if (typeof source?.sessionId === "string" && source.sessionId.trim()) {
+		return source.sessionId.trim();
 	}
 	return undefined;
 }
@@ -105,38 +151,65 @@ export function createProactiveCompactionStream(model: Model<Api>, contextTokens
 }
 
 export class ProactiveCompactionController {
-	private settingsSource: CompactionSettingsSource | undefined;
+	private settingsManager: CompatibleSettingsManager | undefined;
+	private cachedCompactionSettings: ProactiveCompactionSettings | undefined;
+	private closeWebSocketSessions: CloseCodexWebSocketSessions | undefined;
 	private pending: { modelKey: string; contextTokens: number; threshold: number } | undefined;
 
 	constructor(
 		private readonly agentDir: string,
 		private readonly providerId: string,
-	) {}
+		closeWebSocketSessions?: CloseCodexWebSocketSessions,
+	) {
+		this.closeWebSocketSessions = closeWebSocketSessions;
+	}
+
+	setCloseWebSocketSessions(closeWebSocketSessions?: CloseCodexWebSocketSessions): void {
+		this.closeWebSocketSessions = closeWebSocketSessions;
+	}
+
+	private resetWebSocketSession(sessionId?: string): void {
+		if (!sessionId || !this.closeWebSocketSessions) {
+			return;
+		}
+		try {
+			this.closeWebSocketSessions(sessionId);
+		} catch {
+			// Best-effort cleanup; errors must not interrupt compaction handling.
+		}
+	}
 
 	register(pi: ExtensionAPI): void {
 		pi.on("session_start", (_event, ctx) => {
-			// Oh My Pi hosts have no project-trust prompt and omit ctx.isProjectTrusted;
-			// fall back to trust (Pi's own default when the option is omitted). OMP also
-			// shims SettingsManager.create() to return a Promise of its settings proxy,
-			// so resolve both host shapes before use.
+			this.cachedCompactionSettings = undefined;
+			this.settingsManager = undefined;
 			const projectTrusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
-			const created = SettingsManager.create(ctx.cwd, this.agentDir, { projectTrusted }) as unknown;
-			const source = toCompactionSettingsSource(created);
-			if (source) {
-				this.settingsSource = source;
-			} else if (typeof (created as PromiseLike<unknown>)?.then === "function") {
-				void (created as PromiseLike<unknown>).then((resolved) => {
-					const ompSource = toCompactionSettingsSource(resolved);
-					if (ompSource) {
-						this.settingsSource = ompSource;
-					}
+			try {
+				const created: unknown = SettingsManager.create(ctx.cwd, this.agentDir, {
+					projectTrusted,
 				});
+				if (isPromiseLike(created)) {
+					void created.then((manager) => {
+						this.settingsManager = isCompatibleSettingsManager(manager) ? manager : undefined;
+						this.cachedCompactionSettings = this.settingsManager
+							? readCompactionSettings(this.settingsManager)
+							: undefined;
+					});
+				} else {
+					this.settingsManager = isCompatibleSettingsManager(created) ? created : undefined;
+					this.cachedCompactionSettings = this.settingsManager
+						? readCompactionSettings(this.settingsManager)
+						: undefined;
+				}
+			} catch {
+				this.settingsManager = undefined;
 			}
 			this.pending = undefined;
 		});
 
 		pi.on("session_shutdown", () => {
-			this.settingsSource = undefined;
+			this.settingsManager = undefined;
+			this.cachedCompactionSettings = undefined;
 			this.pending = undefined;
 		});
 
@@ -146,8 +219,12 @@ export class ProactiveCompactionController {
 			this.pending = undefined;
 		});
 
-		pi.on("session_compact", () => {
+		pi.on("session_compact", (_event, ctx) => {
 			this.pending = undefined;
+			// CLIProxyAPI binds server-side Codex context to the WebSocket. Compaction
+			// only rewrites the client message list, so reuse would keep cacheRead high
+			// and retrigger proactive compaction on a now-small session.
+			this.resetWebSocketSession(resolveCompactionSessionId(ctx));
 		});
 
 		pi.on("agent_settled", () => {
@@ -163,12 +240,19 @@ export class ProactiveCompactionController {
 				return;
 			}
 
-			const settingsSource = this.settingsSource;
-			if (!settingsSource) {
+			const settingsManager = this.settingsManager;
+			if (!settingsManager) {
 				return;
 			}
-			await settingsSource.reload();
-			const settings = settingsSource.getCompactionSettings();
+			await reloadSettings(settingsManager);
+			const refreshedSettings = readCompactionSettings(settingsManager);
+			if (refreshedSettings) {
+				this.cachedCompactionSettings = refreshedSettings;
+			}
+			const settings = refreshedSettings ?? this.cachedCompactionSettings;
+			if (!settings) {
+				return;
+			}
 			const contextTokens = ctx.getContextUsage()?.tokens;
 			if (contextTokens === null || contextTokens === undefined) {
 				return;
@@ -186,7 +270,15 @@ export class ProactiveCompactionController {
 	}
 
 	getCompactionSettings(): ProactiveCompactionSettings | undefined {
-		return this.settingsSource?.getCompactionSettings();
+		const current = this.settingsManager ? readCompactionSettings(this.settingsManager) : undefined;
+		if (current) {
+			this.cachedCompactionSettings = current;
+		}
+		return current ?? this.cachedCompactionSettings;
+	}
+
+	getSettings(): ProactiveCompactionSettings | undefined {
+		return this.getCompactionSettings();
 	}
 
 	wrapStreamSimple(streamSimple: CliproxyCodexStreamSimple): CliproxyCodexStreamSimple {
@@ -197,6 +289,7 @@ export class ProactiveCompactionController {
 			}
 
 			this.pending = undefined;
+			this.resetWebSocketSession(options?.sessionId);
 			return createProactiveCompactionStream(model, pending.contextTokens, pending.threshold);
 		};
 	}

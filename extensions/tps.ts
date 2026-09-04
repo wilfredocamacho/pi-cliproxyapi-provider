@@ -1,5 +1,6 @@
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { formatGatewayTokensPerSecond, wrapFetchCaptureTokensPerSecond } from "./gateway-telemetry.ts";
 import { pauseController } from "./pause.ts";
 
 const STATUS_KEY = "tps";
@@ -32,6 +33,8 @@ export default function (pi: ExtensionAPI) {
 	let cacheRead = 0;
 	let cacheWrite = 0;
 	let totalTokens = 0;
+	let capturedTokensPerSecond: number | undefined;
+	let restoreFetch: (() => void) | undefined;
 
 	function clearRefreshTimer(): void {
 		if (refreshTimer === undefined) return;
@@ -120,6 +123,21 @@ export default function (pi: ExtensionAPI) {
 		cacheWrite = 0;
 		totalTokens = 0;
 		refreshStatus();
+		capturedTokensPerSecond = undefined;
+		if (!restoreFetch) {
+			const originalFetch = globalThis.fetch;
+			globalThis.fetch = wrapFetchCaptureTokensPerSecond(
+				(input, init) => {
+					return originalFetch.call(globalThis, input, init);
+				},
+				(tpsValue) => {
+					capturedTokensPerSecond = tpsValue;
+				},
+			);
+			restoreFetch = () => {
+				globalThis.fetch = originalFetch;
+			};
+		}
 
 		clearRefreshTimer();
 		refreshTimer = setInterval(() => refreshStatus(), REFRESH_INTERVAL_MS);
@@ -158,7 +176,9 @@ export default function (pi: ExtensionAPI) {
 
 		if (elapsedMs <= 0) return;
 
-		const tps = output > 0 ? (output / elapsedSecondsExact).toFixed(1) : "--";
+		const tps = formatGatewayTokensPerSecond(capturedTokensPerSecond);
+		restoreFetch?.();
+		restoreFetch = undefined;
 		const message = `TPS ${tps} tok/s. out ${output.toLocaleString()}, in ${input.toLocaleString()}, cache r/w ${cacheRead.toLocaleString()}/${cacheWrite.toLocaleString()}, total ${totalTokens.toLocaleString()}, ${elapsedSecondsExact.toFixed(1)}s`;
 		ctx.ui.notify(message, "info");
 	});
@@ -170,5 +190,8 @@ export default function (pi: ExtensionAPI) {
 		pausedDurationAtStartMs = 0;
 		pauseWasEnabledAtStart = false;
 		statusCtx = null;
+		restoreFetch?.();
+		restoreFetch = undefined;
+		capturedTokensPerSecond = undefined;
 	});
 }

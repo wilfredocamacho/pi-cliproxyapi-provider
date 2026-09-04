@@ -8,10 +8,11 @@ Provider extension that discovers models from [CLIProxyAPI](https://github.com/r
 2. Interactive setup collects `baseUrl` + `apiKey` via `/login CLIProxyAPI` or `/login cliproxyapi`.
 3. Fetches `{root}/v1/models?client_version=pi`.
 4. Maps the CLIProxyAPI catalog into pi models, including Fast service-tier capability.
-5. Registers inference against `{root}/backend-api/`.
+5. Registers inference against `{root}/backend-api/` or `{root}/v1/`, depending on the selected protocol.
 6. Provides `/fast` to toggle OpenAI priority processing for supported models.
 7. Caches the model catalog in `~/.pi/agent/cliproxyapi-models.json`, refreshes it in the background on startup, and provides `/cliproxyapi-refresh` to force a refresh.
 8. In interactive TUI sessions, shows footer elapsed time during runs and a TPS / token usage toast when the agent settles.
+9. After compaction, closes the reused Codex WebSocket for that session so CLIProxyAPI's server-side context resets with the compacted client messages.
 
 ## Install
 
@@ -105,6 +106,7 @@ Optional fields:
 | `providerName` | `CLIProxyAPI` | Display name in `/login` and UI |
 | `fast` | `false` | Persisted Fast mode preference; only applies to catalog-supported models |
 | `pause` | `false` | Persisted request-pause preference; provider requests wait until it is cleared |
+| `protocol` | auto-detected | Protocol mode (`"openai-codex"` or `"openai-responses"`) |
 
 ### Environment overrides
 
@@ -115,6 +117,7 @@ Optional fields:
 | `CLIPROXYAPI_PROVIDER_ID` | `providerId` |
 | `CLIPROXYAPI_PROVIDER_NAME` | `providerName` |
 | `CLIPROXYAPI_FAST` | `fast` (`true` / `false`, also accepts `1`, `0`, `yes`, `no`, `on`, `off`) |
+| `CLIPROXYAPI_PROTOCOL` | `protocol` (`openai-codex` or `openai-responses`) |
 
 Resolution order for connection settings:
 
@@ -125,19 +128,33 @@ Resolution order for connection settings:
 
 The Fast preference resolves separately as `CLIPROXYAPI_FAST` → `cliproxyapi.json` → `false`.
 
-### baseUrl normalization
+### Pi transport preference
 
-Preferred form is **host:port only**:
+The plugin does not define or override a separate transport setting. Pi's global `transport` preference is forwarded unchanged to the Codex stream implementation:
 
-| Input | Inference baseUrl | Models URL |
-| ------- | ------------------- | ------------ |
-| `http://127.0.0.1:8317` | `http://127.0.0.1:8317/backend-api/` | `http://127.0.0.1:8317/v1/models?client_version=pi` |
-| `http://127.0.0.1:8317/backend-api` | `http://127.0.0.1:8317/backend-api/` | same models URL |
-| `http://127.0.0.1:8317/v1` | `http://127.0.0.1:8317/backend-api/` | same models URL |
-| `127.0.0.1:8317` | `http://127.0.0.1:8317/backend-api/` | same models URL |
+| Pi setting | Pi-to-CLIProxyAPI behavior |
+| ------- | --------- |
+| `auto` (default) | Probes WebSocket availability; falls back to SSE before the first stream begins. |
+| `websocket` / `websocket-cached` | Connects directly via WebSocket. |
+| `sse` | Uses SSE for every request. |
 
-The host then sends inference traffic to `{inference}/codex/responses`.
+The downstream transport between Pi and CLIProxyAPI operates independently of CLIProxyAPI's upstream credential executor selection.
 
+### Protocol modes & baseUrl normalization
+
+The plugin supports two protocols:
+
+- **`openai-codex`** (default for host-only and `/backend-api` paths): connects to CLIProxyAPI's Codex emulation layer (`/backend-api/codex/responses` or `/codex/responses`).
+- **`openai-responses`** (auto-selected for `/v1` endpoints): connects to standard OpenAI-compatible `/v1/responses` endpoints.
+
+Set `protocol` explicitly in `cliproxyapi.json` or `CLIPROXYAPI_PROTOCOL` to override auto-detection.
+
+| Input | Selected Protocol | Inference baseUrl | Models URL |
+| ------- | ----------------- | ------------------- | ------------ |
+| `127.0.0.1:8317` | `openai-codex` | `http://127.0.0.1:8317/backend-api/` | `http://127.0.0.1:8317/v1/models?client_version=pi` |
+| `http://127.0.0.1:8317/backend-api` | `openai-codex` | `http://127.0.0.1:8317/backend-api/` | `http://127.0.0.1:8317/v1/models?client_version=pi` |
+| `http://relay.example.com/v1` | `openai-responses` | `http://relay.example.com/v1/` | `http://relay.example.com/v1/models?client_version=pi` |
+| `http://127.0.0.1:8317/v1` (`protocol: "openai-codex"`) | `openai-codex` | `http://127.0.0.1:8317/backend-api/` | `http://127.0.0.1:8317/v1/models?client_version=pi` |
 ## Fast mode
 
 OpenAI Fast mode requests the priority service tier. It can reduce latency for supported models, but consumes more OpenAI/Codex credits or incurs priority-processing pricing.
@@ -247,3 +264,4 @@ Disable just this helper via `pi config` or `omp config` if you only want the CL
   - non-200 / network / invalid baseUrl → nothing is persisted; re-enter baseUrl + API key
 - If CPA returns HTTP 200 with zero usable models: login still succeeds; re-run `/login CLIProxyAPI` later after models become available.
 - If the selected model does not provide a non-empty `service_tiers` array: the request is left unchanged; `/fast` still updates the global preference and warns when enabling it.
+- After `/compact`, threshold compaction, or overflow recovery, the provider closes the reused Codex WebSocket for the current session. CLIProxyAPI binds server-side context to the connection, so a reused socket would keep reporting a near-full `cacheRead` and retrigger proactive compaction even though the client context is now small. SSE is unaffected because it bills from the request body.

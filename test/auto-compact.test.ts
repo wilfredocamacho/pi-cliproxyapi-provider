@@ -2,11 +2,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Api, type AssistantMessage, isContextOverflow, type Model } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { afterEach, describe, expect, it } from "vitest";
+import { type ExtensionAPI, type ExtensionContext, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	PROACTIVE_COMPACTION_ERROR_PREFIX,
 	ProactiveCompactionController,
+	resolveCompactionSessionId,
 	shouldScheduleProactiveCompaction,
 } from "../extensions/auto-compact.ts";
 import type { CliproxyCodexStreamSimple } from "../extensions/codex-stream.ts";
@@ -84,6 +85,7 @@ describe("proactive compaction controller", () => {
 			const dir = tempDirs.pop();
 			if (dir) rmSync(dir, { recursive: true, force: true });
 		}
+		vi.restoreAllMocks();
 	});
 
 	function setup(enabled = true) {
@@ -93,11 +95,13 @@ describe("proactive compaction controller", () => {
 		const settingsPath = join(agentDir, "settings.json");
 		writeFileSync(settingsPath, `${JSON.stringify({ compaction: { enabled, reserveTokens: RESERVE_TOKENS } })}\n`);
 
-		const handlers = new Map<string, (event: any, ctx: ExtensionContext) => unknown>();
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
 		const pi = {
-			on: (event: string, handler: (event: any, ctx: ExtensionContext) => unknown) => handlers.set(event, handler),
+			on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) =>
+				handlers.set(event, handler),
 		} as unknown as ExtensionAPI;
-		const controller = new ProactiveCompactionController(agentDir, "cliproxyapi");
+		const closeWebSocketSessions = vi.fn();
+		const controller = new ProactiveCompactionController(agentDir, "cliproxyapi", closeWebSocketSessions);
 		controller.register(pi);
 
 		const model = {
@@ -106,9 +110,12 @@ describe("proactive compaction controller", () => {
 			api: "openai-codex-responses",
 			contextWindow: CONTEXT_WINDOW,
 		} as Model<Api>;
+		const sessionId = "session-compact-1";
 		const ctx = {
 			cwd,
 			model,
+			sessionId,
+			sessionManager: { getSessionId: () => sessionId },
 			isProjectTrusted: () => false,
 			getContextUsage: () => ({ tokens: THRESHOLD + 1, contextWindow: CONTEXT_WINDOW, percent: 82.4 }),
 		} as unknown as ExtensionContext;
@@ -117,19 +124,40 @@ describe("proactive compaction controller", () => {
 		const baseResult = {} as ReturnType<CliproxyCodexStreamSimple>;
 		const baseStream: CliproxyCodexStreamSimple = () => baseResult;
 		const wrapped = controller.wrapStreamSimple(baseStream);
-		return { ctx, handlers, model, wrapped, baseResult, settingsPath };
+		return { ctx, handlers, model, wrapped, baseResult, settingsPath, closeWebSocketSessions, sessionId, controller };
 	}
 
 	it("injects one overflow before the next provider request", async () => {
-		const { ctx, handlers, model, wrapped, baseResult } = setup();
+		const { ctx, handlers, model, wrapped, baseResult, closeWebSocketSessions, sessionId } = setup();
 		await handlers.get("turn_end")?.({ message: assistantMessage(THRESHOLD + 1), toolResults: [{}] }, ctx);
 
-		const proactiveStream = wrapped(model, { messages: [] });
+		const proactiveStream = wrapped(model, { messages: [] }, { sessionId });
 		const error = await proactiveStream.result();
 		expect(error.stopReason).toBe("error");
 		expect(error.errorMessage).toBe(`${PROACTIVE_COMPACTION_ERROR_PREFIX} (${THRESHOLD + 1} > ${THRESHOLD})`);
 		expect(isContextOverflow(error, CONTEXT_WINDOW)).toBe(true);
+		expect(closeWebSocketSessions).toHaveBeenCalledWith(sessionId);
 		expect(wrapped(model, { messages: [] })).toBe(baseResult);
+	});
+
+	it("resets the Codex WebSocket session on session_compact", async () => {
+		const { ctx, handlers, closeWebSocketSessions, sessionId } = setup();
+		await handlers.get("session_compact")?.({}, ctx);
+		expect(closeWebSocketSessions).toHaveBeenCalledWith(sessionId);
+	});
+
+	it("ignores session_compact without a resolvable session id", async () => {
+		const { handlers, closeWebSocketSessions } = setup();
+		await handlers.get("session_compact")?.({}, {} as ExtensionContext);
+		expect(closeWebSocketSessions).not.toHaveBeenCalled();
+	});
+
+	it("does not let a throwing WebSocket closer break session_compact", async () => {
+		const { ctx, handlers, controller } = setup();
+		controller.setCloseWebSocketSessions(() => {
+			throw new Error("boom");
+		});
+		expect(() => handlers.get("session_compact")?.({}, ctx)).not.toThrow();
 	});
 
 	it("registers the session on OMP hosts that do not implement ctx.isProjectTrusted", () => {
@@ -137,12 +165,16 @@ describe("proactive compaction controller", () => {
 		const cwd = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-cwd-"));
 		tempDirs.push(agentDir, cwd);
 		const settingsPath = join(agentDir, "settings.json");
-		writeFileSync(settingsPath, `${JSON.stringify({ compaction: { enabled: true, reserveTokens: RESERVE_TOKENS } })}\n`);
+		writeFileSync(
+			settingsPath,
+			`${JSON.stringify({ compaction: { enabled: true, reserveTokens: RESERVE_TOKENS } })}\n`,
+		);
 
 		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
 		const pi = {
-			on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) => handlers.set(event, handler),
-		} as unknown as ExtensionAPI; // mock boundary: narrower shape than ExtensionAPI
+			on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) =>
+				handlers.set(event, handler),
+		} as unknown as ExtensionAPI;
 		const controller = new ProactiveCompactionController(agentDir, "cliproxyapi");
 		controller.register(pi);
 
@@ -188,5 +220,157 @@ describe("proactive compaction controller", () => {
 
 		await handlers.get("turn_end")?.({ message, toolResults: [{}] }, ctx);
 		expect(wrapped(model, { messages: [] })).toBe(baseResult);
+	});
+
+	it("supports OMP settings managers returned asynchronously", async () => {
+		const manager = {
+			get(key: string) {
+				return key === "compaction.enabled" ? true : key === "compaction.reserveTokens" ? 24000 : undefined;
+			},
+		};
+		vi.spyOn(SettingsManager, "create").mockReturnValue(Promise.resolve(manager) as unknown as SettingsManager);
+
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-agent-"));
+		const cwd = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-cwd-"));
+		tempDirs.push(agentDir, cwd);
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+		const pi = {
+			on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) =>
+				handlers.set(event, handler),
+		} as unknown as ExtensionAPI;
+		const controller = new ProactiveCompactionController(agentDir, "cliproxyapi");
+		controller.register(pi);
+
+		const ctx = {
+			cwd,
+			isProjectTrusted: () => true,
+		} as unknown as ExtensionContext;
+		await handlers.get("session_start")?.({}, ctx);
+
+		expect(controller.getCompactionSettings()).toEqual({
+			enabled: true,
+			reserveTokens: 24000,
+		});
+	});
+
+	it("retains last known settings when a later reload or read fails", async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-agent-"));
+		const cwd = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-cwd-"));
+		tempDirs.push(agentDir, cwd);
+
+		const state = {
+			enabled: true,
+			reserveTokens: 20000,
+			shouldThrow: false,
+		};
+		const manager = {
+			async reload() {
+				if (state.shouldThrow) {
+					throw new Error("disk failure");
+				}
+			},
+			getCompactionSettings() {
+				if (state.shouldThrow) {
+					throw new Error("read failure");
+				}
+				return {
+					enabled: state.enabled,
+					reserveTokens: state.reserveTokens,
+				};
+			},
+		};
+		vi.spyOn(SettingsManager, "create").mockReturnValue(manager as unknown as SettingsManager);
+
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+		const pi = {
+			on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) =>
+				handlers.set(event, handler),
+		} as unknown as ExtensionAPI;
+		const controller = new ProactiveCompactionController(agentDir, "cliproxyapi");
+		controller.register(pi);
+
+		const model = {
+			id: "gpt-5.6-sol",
+			provider: "cliproxyapi",
+			api: "openai-codex-responses",
+			contextWindow: CONTEXT_WINDOW,
+		} as Model<Api>;
+		const ctx = {
+			cwd,
+			model,
+			isProjectTrusted: () => true,
+			getContextUsage: () => ({ tokens: CONTEXT_WINDOW - 10000, contextWindow: CONTEXT_WINDOW, percent: 90 }),
+		} as unknown as ExtensionContext;
+
+		await handlers.get("session_start")?.({}, ctx);
+		expect(controller.getCompactionSettings()).toEqual({ enabled: true, reserveTokens: 20000 });
+
+		state.shouldThrow = true;
+		await expect(
+			handlers.get("turn_end")?.({ message: assistantMessage(CONTEXT_WINDOW - 10000), toolResults: [{}] }, ctx),
+		).resolves.toBeUndefined();
+		expect(controller.getCompactionSettings()).toEqual({ enabled: true, reserveTokens: 20000 });
+	});
+
+	it("falls back safely when SettingsManager.create throws", async () => {
+		vi.spyOn(SettingsManager, "create").mockImplementation(() => {
+			throw new Error("permission denied");
+		});
+
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-agent-"));
+		const cwd = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-cwd-"));
+		tempDirs.push(agentDir, cwd);
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+		const pi = {
+			on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) =>
+				handlers.set(event, handler),
+		} as unknown as ExtensionAPI;
+		const controller = new ProactiveCompactionController(agentDir, "cliproxyapi");
+		controller.register(pi);
+
+		const ctx = { cwd, isProjectTrusted: () => true } as unknown as ExtensionContext;
+		await handlers.get("session_start")?.({}, ctx);
+		expect(controller.getCompactionSettings()).toBeUndefined();
+	});
+
+	it("falls back safely when SettingsManager.create returns an unsupported object", async () => {
+		vi.spyOn(SettingsManager, "create").mockReturnValue({} as unknown as SettingsManager);
+
+		const agentDir = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-agent-"));
+		const cwd = mkdtempSync(join(tmpdir(), "pi-cliproxyapi-auto-compact-cwd-"));
+		tempDirs.push(agentDir, cwd);
+		const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+		const pi = {
+			on: (event: string, handler: (event: unknown, ctx: ExtensionContext) => unknown) =>
+				handlers.set(event, handler),
+		} as unknown as ExtensionAPI;
+		const controller = new ProactiveCompactionController(agentDir, "cliproxyapi");
+		controller.register(pi);
+
+		const ctx = { cwd, isProjectTrusted: () => true } as unknown as ExtensionContext;
+		await handlers.get("session_start")?.({}, ctx);
+		expect(controller.getCompactionSettings()).toBeUndefined();
+	});
+});
+
+describe("resolveCompactionSessionId", () => {
+	it("prefers sessionManager.getSessionId over a stale sessionId field", () => {
+		expect(
+			resolveCompactionSessionId({
+				sessionId: "stale",
+				sessionManager: { getSessionId: () => "live-session" },
+			}),
+		).toBe("live-session");
+	});
+
+	it("falls back to sessionId property when sessionManager is absent", () => {
+		expect(resolveCompactionSessionId({ sessionId: "direct-session" })).toBe("direct-session");
+	});
+
+	it("returns undefined when source is missing or fields are empty", () => {
+		expect(resolveCompactionSessionId()).toBeUndefined();
+		expect(resolveCompactionSessionId({})).toBeUndefined();
+		expect(resolveCompactionSessionId({ sessionId: "   " })).toBeUndefined();
+		expect(resolveCompactionSessionId({ sessionManager: { getSessionId: () => "" } })).toBeUndefined();
 	});
 });
